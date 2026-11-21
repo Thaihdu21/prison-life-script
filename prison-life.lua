@@ -1,4 +1,8 @@
--- PrisonHub v3.3 | WindUI | Cuộc Sống Trong Nhà Tù
+-- PrisonHub v3.7 | WindUI | Cuộc Sống Trong Nhà Tù
+-- v3.7: Door Unlock (mở mọi cửa phía client), Auto Eat (tự ăn khi HP thấp, hết đồ thì tự đi lấy)
+-- v3.6: X-Ray (nhìn xuyên tường, mờ 0.6–0.7), Auto Punch + Loop Teleport đấm tay thật (cơ chế đấm của game), chọn người cho Loop súng / Loop đấm (tab Lists), Loop teleport tới người đã chọn (tab Players)
+-- v3.5: Loop TP + Auto Gun tự chọn mục tiêu theo team (Inmates/Criminals → Guards), nhặt súng ở Guard base cho mọi team (Remington → M4A1/MP5/Revolver/M700), Server Hop chỉ vào server ≥ N người (mặc định 10)
+-- v3.4: Leo thang dùng súng khi bắt hụt N lần (Remington 870 ưu tiên, tự nhặt ở Guard base), Blacklist/Whitelist, Loop Teleport + Auto Gun
 -- v3.3: Server Hop + Rejoin (tab Utility), Auto Arrest/Aura tự Taser cả Criminals và Trespassing Inmates trước khi bắt
 -- v3.2: Arrest Aura (không teleport), Auto Arrest tự dùng Taser bắn Hostile Inmates rồi bắt ngay
 --       (Hostile Inmates chỉ bắt được khi có attribute "Tased" - xác nhận từ HandcuffsClient)
@@ -79,6 +83,7 @@ local MovementTab = Window:Tab({ Title="Movement",  Icon="zap" })
 local CarTab      = Window:Tab({ Title="Car",       Icon="car" })
 local TeleportTab = Window:Tab({ Title="Teleport",  Icon="map-pin" })
 local PlayersTab  = Window:Tab({ Title="Players",   Icon="user" })
+local ListTab     = Window:Tab({ Title="Lists",     Icon="list" })
 local PickupTab   = Window:Tab({ Title="Pickups",   Icon="package" })
 local TeamSwapTab = Window:Tab({ Title="Team Swap", Icon="refresh-cw" })
 local ESPTab      = Window:Tab({ Title="ESP",       Icon="eye" })
@@ -173,7 +178,7 @@ CombatTab:Toggle({ Title="God Mode", Desc="Keeps health at max every frame", Def
     end
 end })
 
-CombatTab:Toggle({ Title="Kill Aura", Desc="Auto melee on players in range (meleeEvent)", Default=false, Callback=function(v)
+CombatTab:Toggle({ Title="Kill Aura", Desc="Gọi thẳng meleeEvent trên người trong tầm (không dùng animation đấm thật; xem Auto Punch bên dưới)", Default=false, Callback=function(v)
     state.killAura = v
     if killAuraConn then killAuraConn:Disconnect(); killAuraConn = nil end
     if not v then return end
@@ -659,11 +664,28 @@ MovementTab:Button({ Title="Hover Down -5", Callback=function() if hoverTargetY 
 local arrestRemote = Remotes and Remotes:FindFirstChild("ArrestPlayer")
 local reloadRemote = GunRemotes and GunRemotes:FindFirstChild("FuncReload")
 local ARREST_REACH, TASER_RANGE, TASER_RELOAD = 7, 45, 3.4
-local arrestCfg = { radius=100, cooldown=2.5, criminals=true, trespass=true, hostile=true, tp=true, useTaser=true, auraRange=7, taseCriminals=true, taseTrespass=true }
+local PREFERRED_GUN = "Remington 870"
+local arrestCfg = {
+    radius=100, cooldown=2.5, criminals=true, trespass=true, hostile=true, tp=true, useTaser=true, auraRange=7,
+    taseCriminals=true, taseTrespass=true,
+    escalate=false, failsBeforeGun=3, autoFetchGun=true,
+}
 local arrestBusy, arrestedAt, lastTased = false, {}, {}
+local arrestFails = {} -- [player] = { n=số lần dịch chuyển tới mà bắt hụt, char=Character, t=lần cuối }
 local taserReadyAt = 0
-state.autoArrest, state.arrestAura = false, false
+state.autoArrest, state.arrestAura, state.killLoop = false, false, false
 local arrestConn, auraConn
+local gunPickup  -- gán sau khi phần PICKUPS được định nghĩa
+local killTarget, punchTarget -- target hiện tại của Loop TP + Auto Gun / Loop TP đấm tay (khai báo sớm để Auto Arrest nhường)
+
+-- Blacklist / Whitelist: mode = nil | "black" | "white" (loại trừ nhau)
+--   black = ưu tiên bắt những người trong list; white = không bao giờ bắt/bắn những người trong list
+local listCfg = { mode = nil, black = {}, white = {}, pick = {} } -- pick = người được chọn cho Loop súng / Loop đấm
+local function isListed(set, p)
+    return set[p.Name:lower()] == true or set[p.DisplayName:lower()] == true
+end
+local function isWhitelisted(p) return listCfg.mode == "white" and isListed(listCfg.white, p) end
+local function isBlacklisted(p) return listCfg.mode == "black" and isListed(listCfg.black, p) end
 
 local losParams = RaycastParams.new()
 losParams.FilterType = Enum.RaycastFilterType.Exclude
@@ -690,6 +712,79 @@ end
 local function setPos(root, cf)
     root.CFrame = cf
     if hoverTargetY then hoverTargetY = cf.Position.Y end
+end
+
+-- ----- Súng trong kho đồ (Remington 870 ưu tiên) -----
+-- Format bắn xác nhận từ GunController: ShootEvent:FireServer({ {head, hitPos, hitPart} x ProjectileCount })
+local gunPropsCache, gunState = {}, setmetatable({}, { __mode = "k" })
+local function gunProps(tool)
+    local cached = gunPropsCache[tool.Name]
+    if cached then return cached end
+    local props
+    pcall(function()
+        props = require(ReplicatedStorage.SharedModules.ToolProperties[tool.Name])
+    end)
+    if type(props) ~= "table" then props = { MaxAmmo = 6, FireRate = 0.3, ReloadTime = 3, ProjectileCount = 1 } end
+    gunPropsCache[tool.Name] = props
+    return props
+end
+local function fireGun(tool, targetChar)
+    local aim = targetChar and (targetChar:FindFirstChild("Head") or targetChar:FindFirstChild("HumanoidRootPart"))
+    local myChar = LocalPlayer.Character
+    local origin = myChar and (myChar:FindFirstChild("Head") or myChar:FindFirstChild("HumanoidRootPart"))
+    if not (shootEvent and aim and origin) or tool.Parent ~= myChar then return false end
+    local props = gunProps(tool)
+    local st = gunState[tool]
+    if not st then st = { ammo = props.MaxAmmo or 1, readyAt = 0 }; gunState[tool] = st end
+    local now = os.clock()
+    if now < st.readyAt then return false end
+    if st.ammo <= 0 then
+        if reloadRemote then task.spawn(function() pcall(function() reloadRemote:InvokeServer() end) end) end
+        st.ammo = props.MaxAmmo or 1
+        st.readyAt = now + (props.ReloadTime or 3) + 0.2
+        return false
+    end
+    local shots = {}
+    for i = 1, props.ProjectileCount or 1 do shots[i] = { origin.Position, aim.Position, aim } end
+    shootEvent:FireServer(shots)
+    st.ammo -= 1
+    st.readyAt = now + (props.FireRate or 0.3) + 0.02
+    return true
+end
+local function anyOtherGun()
+    local tools = ReplicatedStorage:FindFirstChild("Tools")
+    local folder = tools and tools:FindFirstChild("Guns")
+    if not folder then return nil end
+    for _, g in ipairs(folder:GetChildren()) do
+        if g.Name ~= "Taser" and g.Name ~= PREFERRED_GUN then
+            local t = findTool(g.Name)
+            if t then return t end
+        end
+    end
+end
+local lastGunFetch = 0
+local FALLBACK_GUNS = { "M4A1", "MP5", "Revolver", "M700" } -- cũng có ở Guard base
+-- Dùng cho MỌI team (Guards / Inmates / Criminals): chưa có súng thì đi nhặt ở Guard base.
+-- Ưu tiên Remington 870; không nhặt được thì dùng súng khác đang có; chưa có nữa thì nhặt M4A1 / MP5 / Revolver / M700.
+local function ensureGun(allowFetch)
+    local g = findTool(PREFERRED_GUN)
+    if g then return g end
+    if allowFetch and gunPickup and os.clock() - lastGunFetch > 12 then
+        lastGunFetch = os.clock()
+        local ok, msg = gunPickup(PREFERRED_GUN, true)
+        log("INFO", "Nhặt " .. PREFERRED_GUN .. " ở Guard base: " .. tostring(ok) .. " - " .. tostring(msg))
+        g = findTool(PREFERRED_GUN)
+        if g then return g end
+        if not anyOtherGun() then
+            for _, name in ipairs(FALLBACK_GUNS) do
+                local ok2, msg2 = gunPickup(name, true)
+                log("INFO", "Nhặt " .. name .. " ở Guard base: " .. tostring(ok2) .. " - " .. tostring(msg2))
+                local t = findTool(name)
+                if t then return t end
+            end
+        end
+    end
+    return anyOtherGun()
 end
 
 -- "ready"    = bắt được ngay
@@ -742,6 +837,24 @@ local function taseTarget(p, hum)
     return c:GetAttribute("Tased") == true
 end
 
+-- ----- Leo thang: đếm số lần dịch chuyển tới mà bắt hụt -----
+local function failRec(p)
+    local rec = arrestFails[p]
+    if rec and (rec.char ~= p.Character or os.clock() - rec.t > 60) then arrestFails[p] = nil; rec = nil end
+    return rec
+end
+local function bumpFail(p)
+    local rec = failRec(p)
+    if not rec then rec = { n = 0, char = p.Character, t = 0 }; arrestFails[p] = rec end
+    rec.n += 1; rec.t = os.clock()
+    return rec.n
+end
+local function shouldKill(p)
+    if not arrestCfg.escalate then return false end
+    local rec = failRec(p)
+    return rec ~= nil and rec.n >= arrestCfg.failsBeforeGun
+end
+
 -- opts = { tp=bool, reach=studs, radius=studs }
 local function pickTarget(opts)
     local char = LocalPlayer.Character
@@ -751,25 +864,31 @@ local function pickTarget(opts)
     local haveTaser = arrestCfg.useTaser and shootEvent ~= nil and now >= taserReadyAt and findTool("Taser") ~= nil
     local best, bestSt, bestD, bestPrio
     for _, p in ipairs(Players:GetPlayers()) do
-        local st = arrestState(p)
+        local st = (not isWhitelisted(p)) and arrestState(p) or nil
         local hrp = st and p.Character:FindFirstChild("HumanoidRootPart")
-        if hrp and (not arrestedAt[p] or now - arrestedAt[p] > arrestCfg.cooldown) then
+        local kill = hrp ~= nil and opts.tp and shouldKill(p)
+        if hrp and (not arrestedAt[p] or now - arrestedAt[p] > (kill and 0.3 or arrestCfg.cooldown)) then
             local d = (hrp.Position - root.Position).Magnitude
-            local taseOk = false
-            if haveTaser and not p.Character:GetAttribute("Tased") and (not lastTased[p] or now - lastTased[p] > 4) then
-                if opts.tp then taseOk = d <= opts.radius
-                else taseOk = d <= TASER_RANGE and hasLOS(root.Position, p.Character) end
-            end
             local ok
-            if st == "needTase" then
-                ok = taseOk
-            elseif taseOk and wantsPreTase(p) then
-                st, ok = "needTase", true
+            if kill then
+                st, ok = "kill", d <= opts.radius
             else
-                ok = d <= (opts.tp and opts.radius or opts.reach)
+                local taseOk = false
+                if haveTaser and not p.Character:GetAttribute("Tased") and (not lastTased[p] or now - lastTased[p] > 4) then
+                    if opts.tp then taseOk = d <= opts.radius
+                    else taseOk = d <= TASER_RANGE and hasLOS(root.Position, p.Character) end
+                end
+                if st == "needTase" then
+                    ok = taseOk
+                elseif taseOk and wantsPreTase(p) then
+                    st, ok = "needTase", true
+                else
+                    ok = d <= (opts.tp and opts.radius or opts.reach)
+                end
             end
             if ok then
-                local prio = (st == "ready") and 0 or 1
+                local prio = (st == "kill") and -0.5 or ((st == "ready") and 0 or 1)
+                if isBlacklisted(p) then prio = -1 end
                 if not best or prio < bestPrio or (prio == bestPrio and d < bestD) then
                     best, bestSt, bestD, bestPrio = p, st, d, prio
                 end
@@ -779,39 +898,86 @@ local function pickTarget(opts)
     return best, bestSt
 end
 
+-- Teleport sát target và xả súng tới khi chết / hết giờ / mất điều kiện
+local function killBurst(p, gun, hum, root, seconds)
+    if not equipTool(gun, hum) then return end
+    local t0 = os.clock()
+    while running and os.clock() - t0 < (seconds or 4) do
+        local c = p.Character
+        local h = c and c:FindFirstChildOfClass("Humanoid")
+        local tr = c and c:FindFirstChild("HumanoidRootPart")
+        if not h or h.Health <= 0 or not tr or c:FindFirstChildOfClass("ForceField") or not root.Parent or hum.Health <= 0 then break end
+        setPos(root, tr.CFrame * CFrame.new(0, 0, 3))
+        fireGun(gun, c)
+        task.wait(0.05)
+    end
+end
+
 local function engage(p, st, opts)
     local char = LocalPlayer.Character
     local root = char and char:FindFirstChild("HumanoidRootPart")
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     if not (root and hum and p.Character) then return false end
     local home = root.CFrame
+    local snapped = false
     local function snap()
         local t = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
-        if t and root.Parent then setPos(root, t.CFrame * CFrame.new(0, 0, 3)); task.wait(0.12) end
+        if t and root.Parent then
+            setPos(root, t.CFrame * CFrame.new(0, 0, 3)); snapped = true; task.wait(0.12)
+        end
     end
     local function goHome()
         if opts.tp and root.Parent and LocalPlayer.Character == char then setPos(root, home) end
     end
+    -- bắt hụt sau khi đã dịch chuyển tới target thì tính 1 lần (chỉ khi bật Leo thang)
+    local function fail()
+        if snapped and opts.tp and arrestCfg.escalate then
+            local n = bumpFail(p)
+            if n == arrestCfg.failsBeforeGun then
+                notify("Leo thang", p.DisplayName .. " bắt hụt " .. n .. " lần, chuyển sang dùng súng")
+            end
+        end
+        goHome()
+        return false
+    end
     arrestedAt[p] = os.clock()
+
+    if st == "kill" then
+        local gun = ensureGun(arrestCfg.autoFetchGun)
+        if gun then
+            local rec = failRec(p)
+            if rec then rec.t = os.clock() end
+            killBurst(p, gun, hum, root, 4)
+            goHome()
+            return true
+        end
+        log("WARN", "Không có súng để leo thang, quay lại thử bắt " .. p.Name)
+        st = arrestState(p) or "ready"
+    end
+
     if st == "needTase" then
         if opts.tp then snap() end
         local hard = p.Character:GetAttribute("Hostile") == true -- Hostile Inmate bắt buộc phải Tased
         if not taseTarget(p, hum) then
             log("WARN", "Taser không làm " .. p.Name .. " bị Tased" .. (hard and "" or " (bắt thẳng)"))
-            if hard then goHome() return false end
+            if hard then return fail() end
         end
     end
     local cuffs = findTool("Handcuffs")
     if not cuffs or not equipTool(cuffs, hum) then goHome() return false end
     if opts.tp then snap() end
     local t = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
-    if not t or (t.Position - root.Position).Magnitude > opts.reach + 0.5 then goHome() return false end
+    if not t or (t.Position - root.Position).Magnitude > opts.reach + 0.5 then return fail() end
     if p.Character:FindFirstChildOfClass("ForceField") then goHome() return false end
     local ok, res = pcall(function() return arrestRemote:InvokeServer(p, 1) end)
     task.wait(0.1)
-    goHome()
-    if ok and res then notify("✓ Arrest", p.DisplayName .. " (" .. (p.Team and p.Team.Name or "?") .. ")") end
-    return ok and res
+    if ok and res then
+        arrestFails[p] = nil
+        goHome()
+        notify("✓ Arrest", p.DisplayName .. " (" .. (p.Team and p.Team.Name or "?") .. ")")
+        return true
+    end
+    return fail()
 end
 
 local function startArrestLoop(interval, optsFn)
@@ -819,6 +985,7 @@ local function startArrestLoop(interval, optsFn)
     return track(RunService.Heartbeat:Connect(function()
         if not running or arrestBusy or os.clock() - last < interval then return end
         last = os.clock()
+        if (state.killLoop and killTarget) or (state.punchLoop and punchTarget) then return end -- Loop TP đang có target thì Arrest nhường
         if not (LocalPlayer.Team and LocalPlayer.Team.Name == "Guards") then return end
         local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
         if not hum or hum.Health <= 0 or not findTool("Handcuffs") then return end
@@ -832,6 +999,311 @@ local function startArrestLoop(interval, optsFn)
             arrestBusy = false
         end)
     end))
+end
+
+-- ===== LOOP TELEPORT + AUTO GUN (v3.4) =====
+-- Bám theo target (teleport liên tục) và bắn bằng súng trong kho đồ (Remington 870 ưu tiên, chưa có thì nhặt ở Guard base)
+local killCfg = { onlyChosen=false, autoTeam=true, tp=true, shoot=true, trespass=true, hostile=true, criminals=true, guards=false, range=50, offset=4 }
+local killToken = 0
+-- Nhóm mục tiêu: autoTeam bật thì chọn theo team của mình
+--   Guards            → Criminals / Hostile Inmates / Trespassing Inmates
+--   Inmates, Criminals → Guards (dịch chuyển tới Guard để bắn)
+-- autoTeam tắt thì dùng các toggle thủ công (bắn Criminals / Hostile / Trespassing / Guards tuỳ chọn)
+local function killGroups()
+    if not killCfg.autoTeam then return killCfg end
+    local t = LocalPlayer.Team and LocalPlayer.Team.Name
+    if t == "Inmates" or t == "Criminals" then
+        return { guards = true, criminals = false, hostile = false, trespass = false }
+    elseif t == "Guards" then
+        return { guards = false, criminals = true, hostile = true, trespass = true }
+    end
+    return killCfg
+end
+local function killEligible(p, g)
+    if p == LocalPlayer or not p.Team or isWhitelisted(p) then return false end
+    g = g or killGroups()
+    local c = p.Character
+    local h = c and c:FindFirstChildOfClass("Humanoid")
+    local hrp = c and c:FindFirstChild("HumanoidRootPart")
+    if not h or h.Health <= 0 or not hrp or c:FindFirstChildOfClass("ForceField") then return false end
+    if killCfg.onlyChosen then return isListed(listCfg.pick, p) end -- chỉ người đã chọn, bỏ qua nhóm
+    local t = p.Team.Name
+    if t == "Criminals" then return g.criminals end
+    if t == "Guards" then return g.guards end
+    if t == "Inmates" then
+        if c:GetAttribute("Hostile") == true then return g.hostile end
+        if c:GetAttribute("Trespassing") == true then return g.trespass end
+    end
+    return false
+end
+local function pickKillTarget()
+    local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if not root then return nil end
+    local best, bestD, bestPrio
+    local groups = killGroups()
+    for _, p in ipairs(Players:GetPlayers()) do
+        if killEligible(p, groups) then
+            local d = (p.Character.HumanoidRootPart.Position - root.Position).Magnitude
+            if killCfg.tp or d <= killCfg.range then
+                local prio = isBlacklisted(p) and 0 or 1
+                if not best or prio < bestPrio or (prio == bestPrio and d < bestD) then best, bestD, bestPrio = p, d, prio end
+            end
+        end
+    end
+    return best
+end
+local function startKillLoop(token)
+    task.spawn(function()
+        local lastPick = 0
+        while running and killToken == token do
+            local char = LocalPlayer.Character
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            local yieldPunch = state.punchLoop and punchTarget ~= nil -- Loop đấm tay được ưu tiên
+            if yieldPunch then killTarget = nil end
+            if root and hum and hum.Health > 0 and not arrestBusy and not yieldPunch then
+                if not killTarget or not killEligible(killTarget) or os.clock() - lastPick > 1.5 then
+                    killTarget = pickKillTarget(); lastPick = os.clock()
+                end
+                local p = killTarget
+                local tr = p and p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+                if p and tr then
+                    if killCfg.tp then
+                        setPos(root, tr.CFrame * CFrame.new(0, 0, killCfg.offset))
+                        root.AssemblyLinearVelocity = Vector3.zero
+                    end
+                    if killCfg.shoot then
+                        local gun = ensureGun(arrestCfg.autoFetchGun) -- có thể yield nếu phải đi nhặt súng
+                        if gun and killToken == token and equipTool(gun, hum) then
+                            local trNow = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+                            if trNow and (killCfg.tp or (trNow.Position - root.Position).Magnitude <= killCfg.range) then
+                                fireGun(gun, p.Character)
+                            end
+                        end
+                    end
+                end
+            end
+            task.wait(0.03)
+        end
+        if killToken == token then killTarget = nil end
+    end)
+end
+
+-- ===== AUTO PUNCH + LOOP TELEPORT PUNCH (v3.6) =====
+-- Đấm bằng cơ chế THẬT của game thay vì gọi thẳng remote như Kill Aura:
+--   PunchButton.MouseButton1Down → fight() → animation fight_left/right → marker "CheckHit"
+--   → raycast dọc cánh tay (~3 stud) → game tự gửi meleeEvent:FireServer(player, 1, 1)
+-- Vì hit được tính bằng raycast từ cánh tay nên phải đứng sát (≈2 stud) và quay mặt về target. Cooldown của game ≈ 0.6s.
+do
+    local punchCfg = { onlyChosen = true, auraRange = 4, offset = 2 }
+    local loopToken, auraToken = 0, 0
+    local lastPunchAt = 0
+    state.punchLoop, state.autoPunch = false, false
+
+    local function getPunchButton()
+        local gui = LocalPlayer:FindFirstChild("PlayerGui")
+        local home = gui and gui:FindFirstChild("Home")
+        local hud = home and home:FindFirstChild("hud")
+        local br = hud and hud:FindFirstChild("BottomRightFrame")
+        local mf = br and br:FindFirstChild("MobileFrame")
+        return mf and mf:FindFirstChild("PunchButton")
+    end
+    local function punchOnce()
+        if os.clock() - lastPunchAt < 0.62 then return false end
+        local btn = getPunchButton()
+        local fired = false
+        if btn and firesignal then fired = pcall(firesignal, btn.MouseButton1Down) end
+        if not fired then -- dự phòng: giả lập phím F (phím đấm của game)
+            pcall(function()
+                local vim = game:GetService("VirtualInputManager")
+                vim:SendKeyEvent(true, Enum.KeyCode.F, false, game)
+                task.wait(0.03)
+                vim:SendKeyEvent(false, Enum.KeyCode.F, false, game)
+            end)
+        end
+        lastPunchAt = os.clock()
+        return true
+    end
+    local function punchEligible(p)
+        if p == LocalPlayer or not p.Team or isWhitelisted(p) then return false end
+        local c = p.Character
+        local h = c and c:FindFirstChildOfClass("Humanoid")
+        local hrp = c and c:FindFirstChild("HumanoidRootPart")
+        if not h or h.Health <= 0 or not hrp or c:FindFirstChildOfClass("ForceField") then return false end
+        if punchCfg.onlyChosen then return isListed(listCfg.pick, p) end
+        -- game chặn Guard đấm Guard
+        if LocalPlayer.Team and LocalPlayer.Team.Name == "Guards" and p.Team.Name == "Guards" then return false end
+        return true
+    end
+    local function standNear(root, tr, dist)
+        local pos = (tr.CFrame * CFrame.new(0, 0, dist)).Position
+        setPos(root, CFrame.lookAt(pos, Vector3.new(tr.Position.X, pos.Y, tr.Position.Z)))
+        root.AssemblyLinearVelocity = Vector3.zero
+    end
+    local function pickPunchTarget()
+        local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+        if not root then return nil end
+        local best, bestD, bestPrio
+        for _, p in ipairs(Players:GetPlayers()) do
+            if punchEligible(p) then
+                local d = (p.Character.HumanoidRootPart.Position - root.Position).Magnitude
+                local prio = isBlacklisted(p) and 0 or 1
+                if not best or prio < bestPrio or (prio == bestPrio and d < bestD) then best, bestD, bestPrio = p, d, prio end
+            end
+        end
+        return best
+    end
+    local function startPunchLoop(token)
+        task.spawn(function()
+            local lastPick = 0
+            while running and loopToken == token do
+                local char = LocalPlayer.Character
+                local root = char and char:FindFirstChild("HumanoidRootPart")
+                local hum = char and char:FindFirstChildOfClass("Humanoid")
+                if root and hum and hum.Health > 0 and not arrestBusy then
+                    if not punchTarget or not punchEligible(punchTarget) or os.clock() - lastPick > 1 then
+                        punchTarget = pickPunchTarget(); lastPick = os.clock()
+                    end
+                    local tr = punchTarget and punchTarget.Character and punchTarget.Character:FindFirstChild("HumanoidRootPart")
+                    if tr then
+                        standNear(root, tr, punchCfg.offset)
+                        punchOnce()
+                    end
+                end
+                task.wait(0.03)
+            end
+            if loopToken == token then punchTarget = nil end
+        end)
+    end
+    local function startPunchAura(token)
+        task.spawn(function()
+            while running and auraToken == token do
+                local char = LocalPlayer.Character
+                local root = char and char:FindFirstChild("HumanoidRootPart")
+                local hum = char and char:FindFirstChildOfClass("Humanoid")
+                if root and hum and hum.Health > 0 and not (state.punchLoop and punchTarget) then
+                    local best, bestD
+                    for _, p in ipairs(Players:GetPlayers()) do
+                        if punchEligible(p) then
+                            local d = (p.Character.HumanoidRootPart.Position - root.Position).Magnitude
+                            if d <= punchCfg.auraRange and (not bestD or d < bestD) then best, bestD = p, d end
+                        end
+                    end
+                    if best then
+                        local tp = best.Character.HumanoidRootPart.Position
+                        root.CFrame = CFrame.lookAt(root.Position, Vector3.new(tp.X, root.Position.Y, tp.Z))
+                        punchOnce()
+                    end
+                end
+                task.wait(0.05)
+            end
+        end)
+    end
+    API.stopPunch = function() loopToken += 1; auraToken += 1; punchTarget = nil end
+
+    local function warnEmpty()
+        if punchCfg.onlyChosen and next(listCfg.pick) == nil then
+            notify("Đấm tay", "Danh sách chọn đang trống. Thêm người ở tab Lists, hoặc tắt \"chỉ người trong danh sách chọn\"")
+        end
+    end
+    divider(CombatTab)
+    CombatTab:Paragraph({ Title="Đấm tay thật (melee)", Desc="Dùng chính cơ chế đấm của game (nút Punch → animation → game tự gửi meleeEvent) thay vì gọi thẳng remote như Kill Aura. Phải đứng sát (≈2–3 stud). Mặc định chỉ đấm người trong danh sách chọn (tab Lists)." })
+    CombatTab:Toggle({ Title="Auto Punch (đấm tay, không teleport)", Desc="Tự quay mặt và đấm người hợp lệ đang trong tầm", Default=false, Callback=function(v)
+        state.autoPunch = v
+        auraToken += 1
+        if not v then return end
+        warnEmpty()
+        startPunchAura(auraToken)
+    end })
+    CombatTab:Slider({ Title="Auto Punch: tầm (stud)", Step=0.5, Value={ Min=2, Max=8, Default=punchCfg.auraRange }, Callback=function(v) punchCfg.auraRange = v end })
+    CombatTab:Toggle({ Title="Loop Teleport + Đấm tay", Desc="Bám sát target (teleport liên tục), quay mặt và đấm tay. Có target thì Arrest / Loop súng tạm nhường", Default=false, Callback=function(v)
+        state.punchLoop = v
+        loopToken += 1
+        punchTarget = nil
+        if not v then return end
+        warnEmpty()
+        startPunchLoop(loopToken)
+    end })
+    CombatTab:Slider({ Title="Loop đấm: khoảng cách đứng (stud)", Step=0.5, Value={ Min=1, Max=4, Default=punchCfg.offset }, Callback=function(v) punchCfg.offset = v end })
+    CombatTab:Toggle({ Title="Đấm: chỉ người trong danh sách chọn", Desc="Bật = chỉ đấm người đã thêm ở tab Lists → Mục tiêu chọn. Tắt = đấm bất kỳ ai (trừ Whitelist; Guard không đấm Guard)", Default=true, Callback=function(v) punchCfg.onlyChosen = v end })
+end
+
+-- ===== BLACKLIST / WHITELIST UI (v3.4) =====
+do
+    local suppress = false
+    local blToggle, wlToggle
+    local function setToggle(t, v)
+        suppress = true
+        pcall(function()
+            if t and t.Set then t:Set(v) elseif t and t.SetValue then t:SetValue(v) end
+        end)
+        task.delay(0.3, function() suppress = false end)
+    end
+    local function resolveKey(q)
+        q = (q or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
+        if q == "" then return nil end
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p.Name:lower() == q or p.DisplayName:lower() == q then return p.Name:lower() end
+        end
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p.Name:lower():sub(1, #q) == q or p.DisplayName:lower():sub(1, #q) == q then return p.Name:lower() end
+        end
+        return q -- không có trong server: lưu theo đúng tên đã gõ (khớp Name hoặc DisplayName)
+    end
+    local function sortedKeys(set)
+        local t = {}
+        for k in pairs(set) do t[#t+1] = k end
+        table.sort(t)
+        return t
+    end
+    ListTab:Paragraph({ Title="Cách dùng", Desc="Blacklist = ưu tiên bắt những người trong list trước (vẫn phải là mục tiêu hợp lệ). Whitelist = không bao giờ bắt/bắn những người trong list. Hai chế độ loại trừ nhau, bật cái này thì cái kia tự tắt. Tắt cả hai = không dùng list. Áp dụng cho Auto Arrest, Arrest Aura, leo thang dùng súng và Loop TP + Auto Gun." })
+    blToggle = ListTab:Toggle({ Title="Dùng Blacklist (ưu tiên bắt)", Default=false, Callback=function(v)
+        if suppress then return end
+        if v then listCfg.mode = "black"; setToggle(wlToggle, false)
+        elseif listCfg.mode == "black" then listCfg.mode = nil end
+    end })
+    wlToggle = ListTab:Toggle({ Title="Dùng Whitelist (không bắt)", Default=false, Callback=function(v)
+        if suppress then return end
+        if v then listCfg.mode = "white"; setToggle(blToggle, false)
+        elseif listCfg.mode == "white" then listCfg.mode = nil end
+    end })
+    local function section(title, key)
+        local para = ListTab:Paragraph({ Title = title, Desc = "(trống)" })
+        local function render()
+            local keys = sortedKeys(listCfg[key])
+            safe("list render", function() para:SetDesc(#keys > 0 and table.concat(keys, ", ") or "(trống)") end)
+        end
+        ListTab:Input({ Title = "Thêm vào " .. title, Desc = "Gõ tên hoặc DisplayName (có thể gõ một phần nếu người đó đang trong server) rồi Enter", Placeholder = "vd: tennguoichoi", Value = "", Callback = function(text)
+            local k = resolveKey(text)
+            if not k then return end
+            listCfg[key][k] = true
+            render()
+            notify(title, "Đã thêm " .. k)
+        end })
+        ListTab:Input({ Title = "Xoá khỏi " .. title, Desc = "Gõ tên cần xoá rồi Enter", Placeholder = "vd: tennguoichoi", Value = "", Callback = function(text)
+            local k = resolveKey(text)
+            if k and listCfg[key][k] then
+                listCfg[key][k] = nil
+                notify(title, "Đã xoá " .. k)
+            elseif k then
+                notify(title, k .. " không có trong list")
+            end
+            render()
+        end })
+        ListTab:Button({ Title = "Xoá hết " .. title, Callback = function() listCfg[key] = {}; render() end })
+        if key == "pick" then
+            ListTab:Button({ Title = "Thêm người đang chọn ở tab Players", Callback = function()
+                local sp = API.getSelectedPlayer and API.getSelectedPlayer()
+                if not sp then notify(title, "Chưa chọn người nào ở tab Players") return end
+                listCfg.pick[sp.Name:lower()] = true
+                render()
+                notify(title, "Đã thêm " .. sp.Name)
+            end })
+        end
+    end
+    section("Blacklist", "black")
+    section("Whitelist", "white")
+    section("Mục tiêu chọn", "pick")
 end
 
 divider(CombatTab)
@@ -863,6 +1335,34 @@ CombatTab:Toggle({ Title="Bắt Criminals", Default=true, Callback=function(v) a
 CombatTab:Toggle({ Title="Bắt Trespassing Inmates", Default=true, Callback=function(v) arrestCfg.trespass = v end })
 CombatTab:Toggle({ Title="Bắt Hostile Inmates", Default=true, Callback=function(v) arrestCfg.hostile = v end })
 CombatTab:Toggle({ Title="Teleport tới target để bắt (Auto Arrest)", Desc="Tắt = chỉ bắt khi target đã ở gần bạn", Default=true, Callback=function(v) arrestCfg.tp = v end })
+divider(CombatTab)
+CombatTab:Paragraph({ Title="Leo thang bằng súng", Desc="Nếu Auto Arrest đã dịch chuyển tới một người quá N lần mà vẫn bắt hụt (vd: bật walkspeed để né), script sẽ lấy súng trong kho đồ (ưu tiên Remington 870, chưa có thì tự đi nhặt ở Guard base) và bắn người đó. Chỉ áp dụng cho Auto Arrest (có teleport)." })
+CombatTab:Toggle({ Title="Leo thang: dùng súng nếu bắt hụt", Default=false, Callback=function(v)
+    arrestCfg.escalate = v
+    if not v then arrestFails = {} end
+end })
+CombatTab:Slider({ Title="Số lần dịch chuyển hụt trước khi dùng súng", Step=1, Value={ Min=1, Max=10, Default=arrestCfg.failsBeforeGun }, Callback=function(v) arrestCfg.failsBeforeGun = v end })
+CombatTab:Toggle({ Title="Tự nhặt Remington 870 ở Guard base", Desc="Tắt = chỉ dùng súng đang có trong kho đồ", Default=true, Callback=function(v) arrestCfg.autoFetchGun = v end })
+
+divider(CombatTab)
+CombatTab:Paragraph({ Title="Loop Teleport + Auto Gun", Desc="Bám theo target (teleport liên tục) và tự bắn bằng súng trong kho đồ. Target gần nhất trong các nhóm đã chọn; Whitelist bị bỏ qua, Blacklist được ưu tiên. Khi đang có target, Auto Arrest / Arrest Aura tạm nhường." })
+CombatTab:Toggle({ Title="Loop Teleport + Auto Gun", Default=false, Callback=function(v)
+    state.killLoop = v
+    killToken += 1
+    killTarget = nil
+    if not v then return end
+    if not shootEvent then notify("Auto Gun", "ShootEvent không tìm thấy") end
+    startKillLoop(killToken)
+end })
+CombatTab:Toggle({ Title="Loop: tự chọn mục tiêu theo team của tôi", Desc="Bật: Guards → bắn Criminals / Hostile / Trespassing Inmates; Inmates hoặc Criminals → dịch chuyển tới Guards để bắn. Tắt: tự chọn nhóm bằng các toggle bên dưới (dùng được cho mọi team)", Default=true, Callback=function(v) killCfg.autoTeam = v end })
+CombatTab:Toggle({ Title="Loop: teleport bám theo target", Desc="Tắt = đứng yên, chỉ bắn target trong tầm", Default=true, Callback=function(v) killCfg.tp = v end })
+CombatTab:Toggle({ Title="Loop: tự bắn bằng súng", Desc="Tắt = chỉ teleport bám theo", Default=true, Callback=function(v) killCfg.shoot = v end })
+CombatTab:Toggle({ Title="Loop: nhắm Trespassing Inmates", Desc="Chỉ có tác dụng khi tắt chế độ tự chọn theo team", Default=true, Callback=function(v) killCfg.trespass = v end })
+CombatTab:Toggle({ Title="Loop: nhắm Hostile Inmates", Desc="Chỉ có tác dụng khi tắt chế độ tự chọn theo team", Default=true, Callback=function(v) killCfg.hostile = v end })
+CombatTab:Toggle({ Title="Loop: nhắm Criminals", Desc="Chỉ có tác dụng khi tắt chế độ tự chọn theo team", Default=true, Callback=function(v) killCfg.criminals = v end })
+CombatTab:Toggle({ Title="Loop: nhắm Guards", Desc="Chỉ có tác dụng khi tắt chế độ tự chọn theo team. Nếu bạn là Guard thì đây là bắn đồng đội", Default=false, Callback=function(v) killCfg.guards = v end })
+CombatTab:Slider({ Title="Loop: tầm bắn khi không teleport (stud)", Step=5, Value={ Min=10, Max=300, Default=killCfg.range }, Callback=function(v) killCfg.range = v end })
+CombatTab:Toggle({ Title="Loop: chỉ nhắm người trong danh sách chọn", Desc="Bật = chỉ bắn người đã thêm ở tab Lists → Mục tiêu chọn (bỏ qua nhóm Criminals / Hostile / Guards...). Whitelist vẫn được tôn trọng", Default=false, Callback=function(v) killCfg.onlyChosen = v end })
 
 -- ===== CAR TAB (Car Fly bằng dịch chuyển + noclip) =====
 do
@@ -1126,6 +1626,28 @@ do
         teleportTo(hrp.Position + Vector3.new(0, 0, 3))
     end })
 
+    API.getSelectedPlayer = function() return selected end
+
+    -- ----- Loop teleport tới người đã chọn -----
+    local loopTpConn
+    local loopTpOffset = 3
+    PlayersTab:Toggle({ Title="Loop teleport tới người đã chọn", Desc="Teleport liên tục tới người đang chọn (dropdown hoặc ô nhập tên), đổi người chọn thì tự bám theo người mới", Default=false, Callback=function(v)
+        state.loopTp = v
+        if loopTpConn then loopTpConn:Disconnect(); loopTpConn = nil end
+        if not v then return end
+        if not selected then notify("Loop teleport", "Chưa chọn người chơi, hãy chọn một người") end
+        loopTpConn = track(RunService.Heartbeat:Connect(function()
+            local p = selected
+            local hrp = p and p.Parent and p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+            local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+            if not hrp or not root then return end
+            root.CFrame = hrp.CFrame * CFrame.new(0, 0, loopTpOffset)
+            root.AssemblyLinearVelocity = Vector3.zero
+            if hoverTargetY then hoverTargetY = root.Position.Y end
+        end))
+    end })
+    PlayersTab:Slider({ Title="Loop teleport: khoảng cách (stud)", Step=1, Value={ Min=0, Max=30, Default=loopTpOffset }, Callback=function(v) loopTpOffset = v end })
+
     -- ----- Spectate -----
     local specConn
     local function stopSpectate()
@@ -1317,11 +1839,19 @@ local function findCandidates(name)
     table.sort(list, function(a,b) return score(a) < score(b) end)
     return list
 end
-local function pickupByName(name)
+local function pickupByName(name, guardOnly)
     if not pickupRemote and not giverRemote then return false, "Không thấy remote nhặt đồ" end
     if hasTool(name) then return true, "Đã có " .. name end
     local candidates = findCandidates(name)
-    if #candidates == 0 then return false, name .. " không có trên map lúc này" end
+    if guardOnly then -- chỉ lấy ở Guard base (X > 0)
+        local filtered = {}
+        for _, m in ipairs(candidates) do
+            local a = anchorPart(m)
+            if a and a.Position.X > 0 then filtered[#filtered+1] = m end
+        end
+        candidates = filtered
+    end
+    if #candidates == 0 then return false, name .. (guardOnly and " không có ở Guard base" or " không có trên map lúc này") end
     local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
     if not hrp then return false, "Chưa có nhân vật" end
     local home = hrp.CFrame
@@ -1352,6 +1882,8 @@ local function pickupByName(name)
     end
     return finish(false, lastMsg)
 end
+gunPickup = pickupByName -- cho Leo thang / Auto Gun tự nhặt Remington
+API.pickup = pickupByName -- cho Auto Eat tự đi lấy đồ ăn (v3.7)
 local function doPickup(name) task.spawn(function() local ok,msg=pickupByName(name); notify(ok and("✓ "..name) or("✗ "..name), msg) end) end
 local function pickupMany(names) task.spawn(function() for _,n in ipairs(names) do local ok,msg=pickupByName(n); notify(ok and("✓ "..n) or("✗ "..n), msg) end end) end
 PickupTab:Paragraph({ Title="Cách hoạt động", Desc="Tp tới item, gửi GiverPressed, rồi tp về. Thông báo ✓/✗ hiện kết quả." })
@@ -1521,6 +2053,66 @@ for _, p in ipairs(Players:GetPlayers()) do hookPlayer(p) end
 track(Players.PlayerAdded:Connect(hookPlayer))
 track(Players.PlayerRemoving:Connect(removeESP))
 
+-- ===== X-RAY (v3.6) =====
+-- Làm mờ mọi vật thể (trừ nhân vật) CHỈ trên màn hình của bạn bằng LocalTransparencyModifier,
+-- nên vẫn thấy tường nhưng nhìn xuyên được; không đổi Transparency thật, không ảnh hưởng người khác.
+do
+    local xrayCfg = { value = 0.65 }
+    local xrayParts, xrayConn, xrayToken = {}, nil, 0
+    state.xray = false
+    local function inCharacter(part)
+        local c = part.Parent
+        while c and c ~= workspace do
+            if c:FindFirstChildOfClass("Humanoid") then return true end
+            c = c.Parent
+        end
+        return false
+    end
+    local function apply(part)
+        if xrayParts[part] or not part:IsA("BasePart") then return end
+        if part.Transparency >= 0.95 or inCharacter(part) then return end
+        xrayParts[part] = true
+        part.LocalTransparencyModifier = xrayCfg.value
+    end
+    local function stopXray()
+        xrayToken += 1
+        if xrayConn then xrayConn:Disconnect(); xrayConn = nil end
+        for part in pairs(xrayParts) do
+            if part.Parent then part.LocalTransparencyModifier = 0 end
+        end
+        xrayParts = {}
+    end
+    local function startXray()
+        stopXray()
+        local token = xrayToken
+        xrayConn = track(workspace.DescendantAdded:Connect(function(d)
+            if state.xray then task.defer(apply, d) end
+        end))
+        task.spawn(function()
+            local n = 0
+            for _, d in ipairs(workspace:GetDescendants()) do
+                if not state.xray or xrayToken ~= token then return end
+                apply(d)
+                n += 1
+                if n % 500 == 0 then task.wait() end
+            end
+        end)
+    end
+    API.stopXray = stopXray
+    ESPTab:Toggle({ Title="X-Ray (nhìn xuyên tường)", Desc="Tường và vật thể mờ đi, vẫn thấy hình dạng. Chỉ đổi trên màn hình bạn", Default=false, Callback=function(v)
+        state.xray = v
+        if v then startXray() else stopXray() end
+    end })
+    ESPTab:Slider({ Title="X-Ray: độ mờ", Desc="0.6–0.7 là mờ vừa; cao hơn = trong hơn", Step=0.05, Value={ Min=0.3, Max=0.95, Default=xrayCfg.value }, Callback=function(v)
+        xrayCfg.value = v
+        if state.xray then
+            for part in pairs(xrayParts) do
+                if part.Parent then part.LocalTransparencyModifier = v end
+            end
+        end
+    end })
+end
+
 -- ===== KILL LOG =====
 local killParagraph = KillsTab:Paragraph({ Title="Recent Kills", Desc="Waiting for kills..." })
 local function renderKills()
@@ -1581,8 +2173,9 @@ UtilTab:Toggle({ Title="Unlock Max Zoom", Default=false, Callback=function(v) sa
 
 -- ===== SERVER HOP + REJOIN (v3.3) =====
 do
-    UtilTab:Paragraph({ Title="Server", Desc="Rejoin = vào lại đúng server này. Hop = sang server public khác (không đầy, không phải server hiện tại)." })
+    UtilTab:Paragraph({ Title="Server", Desc="Rejoin = vào lại đúng server này. Hop = sang server public khác (còn chỗ, từ N người trở lên, không phải server hiện tại)." })
     local hopping = false
+    local hopMin = 10 -- chỉ hop vào server có ít nhất ngần này người
     local function httpGet(url)
         local ok, res = pcall(function() return game:HttpGet(url) end)
         if ok and res then return res end
@@ -1596,13 +2189,13 @@ do
     local function listServers(maxPages)
         local out, cursor = {}, nil
         for _ = 1, maxPages do
-            local url = string.format("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100%s", game.PlaceId, cursor and ("&cursor=" .. cursor) or "")
+            local url = string.format("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Desc&limit=100%s", game.PlaceId, cursor and ("&cursor=" .. cursor) or "")
             local body = httpGet(url)
             if not body then break end
             local ok, data = pcall(function() return HttpService:JSONDecode(body) end)
             if not ok or type(data) ~= "table" or type(data.data) ~= "table" then break end
             for _, sv in ipairs(data.data) do
-                if sv.id ~= game.JobId and type(sv.playing) == "number" and type(sv.maxPlayers) == "number" and sv.playing < sv.maxPlayers - 1 then
+                if sv.id ~= game.JobId and type(sv.playing) == "number" and type(sv.maxPlayers) == "number" and sv.playing >= hopMin and sv.playing < sv.maxPlayers - 1 then
                     out[#out+1] = sv
                 end
             end
@@ -1628,7 +2221,7 @@ do
             for _, sv in ipairs(list) do if not seenIds[sv.id] then fresh[#fresh+1] = sv end end
             if #fresh == 0 then fresh = list end -- hết server mới thì cho phép quay lại server cũ
             if #fresh == 0 then
-                notify("Server Hop", "Không tìm thấy server phù hợp")
+                notify("Server Hop", "Không có server public nào từ " .. hopMin .. " người trở lên còn chỗ")
                 hopping = false
                 return
             end
@@ -1661,19 +2254,133 @@ do
         hopping = false
         notify("Teleport thất bại", tostring(result) .. " " .. tostring(msg or ""))
     end))
+    UtilTab:Slider({ Title="Server Hop: số người tối thiểu", Step=1, Value={ Min=1, Max=30, Default=hopMin }, Callback=function(v) hopMin = v end })
     UtilTab:Button({ Title="Rejoin Server", Desc="Vào lại đúng server hiện tại (server trống thì vào server mới)", Callback=rejoin })
-    UtilTab:Button({ Title="Server Hop (ngẫu nhiên)", Desc="Sang một server public khác, ưu tiên server chưa từng ghé", Callback=function() hop("random") end })
-    UtilTab:Button({ Title="Server Hop (ít người nhất)", Desc="Sang server public vắng nhất còn chỗ", Callback=function() hop("least") end })
+    UtilTab:Button({ Title="Server Hop (ngẫu nhiên)", Desc="Sang một server public khác từ N người trở lên, ưu tiên server chưa từng ghé", Callback=function() hop("random") end })
+    UtilTab:Button({ Title="Server Hop (ít người nhất)", Desc="Sang server vắng nhất trong các server từ N người trở lên (N chỉnh bằng slider)", Callback=function() hop("least") end })
+end
+
+-- ===== v3.7: DOOR UNLOCK + AUTO EAT =====
+-- Cửa của game chạy phía client: LocalDoors lắng nghe attribute LocalPlayerOpened và gỡ "block" khỏi cửa.
+-- Giữ attribute này = true thì cửa luôn mở cho riêng bạn.
+do
+    local CollectionService = game:GetService("CollectionService")
+    local doorHooks, doorAddedConn, doorRemovedConn = {}, nil, nil
+    state.doorUnlock, state.autoEat = false, false
+
+    local function forceOpen(door)
+        if door.Parent and door:GetAttribute("LocalPlayerOpened") ~= true then
+            door:SetAttribute("LocalPlayerOpened", true)
+        end
+    end
+    local function hookDoor(door)
+        if doorHooks[door] then return end
+        forceOpen(door)
+        doorHooks[door] = door:GetAttributeChangedSignal("LocalPlayerOpened"):Connect(function()
+            if state.doorUnlock then task.defer(forceOpen, door) end
+        end)
+    end
+    local function setDoorUnlock(v)
+        state.doorUnlock = v
+        if doorAddedConn then doorAddedConn:Disconnect(); doorAddedConn = nil end
+        if doorRemovedConn then doorRemovedConn:Disconnect(); doorRemovedConn = nil end
+        for door, conn in pairs(doorHooks) do
+            conn:Disconnect()
+            if door.Parent then door:SetAttribute("LocalPlayerOpened", false) end
+        end
+        doorHooks = {}
+        if not v then return end
+        for _, door in ipairs(CollectionService:GetTagged("Door")) do hookDoor(door) end
+        doorAddedConn = track(CollectionService:GetInstanceAddedSignal("Door"):Connect(hookDoor))
+        doorRemovedConn = track(CollectionService:GetInstanceRemovedSignal("Door"):Connect(function(door)
+            local conn = doorHooks[door]
+            if conn then conn:Disconnect(); doorHooks[door] = nil end
+        end))
+    end
+
+    local eatCfg = { hp = 60, fetch = true }
+    local FOOD = { "Breakfast", "Lunch", "Dinner" }
+    local eatEvent = Remotes and Remotes:FindFirstChild("EatFood")
+    local eatToken, lastFetch, lastWarn = 0, 0, 0
+
+    local function locate(name)
+        local c = LocalPlayer.Character
+        local t = (c and c:FindFirstChild(name)) or LocalPlayer.Backpack:FindFirstChild(name)
+        if t and t:IsA("Tool") then return t end
+    end
+    local function findFood()
+        for _, n in ipairs(FOOD) do
+            local t = locate(n)
+            if t and (t:GetAttribute("Quantity") or 0) > 0 then return t end
+        end
+    end
+    local function eatOnce(hum)
+        local food = findFood()
+        if not food then return false end
+        local char = LocalPlayer.Character
+        local prev = char and char:FindFirstChildOfClass("Tool")
+        if prev == food then prev = nil end
+        hum:EquipTool(food)
+        local t0 = os.clock()
+        while food.Parent ~= char and os.clock() - t0 < 0.8 do task.wait(0.03) end
+        if food.Parent ~= char then return false end
+        task.wait(0.15)
+        eatEvent:FireServer()
+        task.wait(3.1)
+        if prev and prev.Parent == LocalPlayer.Backpack and hum.Health > 0 then
+            pcall(function() hum:EquipTool(prev) end)
+        end
+        return true
+    end
+    local function setAutoEat(v)
+        state.autoEat = v
+        eatToken += 1
+        if not v then return end
+        if not eatEvent then notify("Auto Eat", "EatFood không tìm thấy") return end
+        local token = eatToken
+        task.spawn(function()
+            while running and eatToken == token do
+                local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                if hum and hum.Health > 0 and hum.Health < hum.MaxHealth and hum.Health <= eatCfg.hp then
+                    if not findFood() then
+                        if eatCfg.fetch and API.pickup and os.clock() - lastFetch > 20 then
+                            lastFetch = os.clock()
+                            for _, n in ipairs(FOOD) do pcall(API.pickup, n) end
+                        elseif os.clock() - lastWarn > 30 then
+                            lastWarn = os.clock()
+                            notify("Auto Eat", "Không có đồ ăn trong kho đồ")
+                        end
+                    else
+                        local ok, err = pcall(eatOnce, hum)
+                        if not ok then log("ERROR", "auto eat: " .. tostring(err)) end
+                    end
+                end
+                task.wait(0.5)
+            end
+        end)
+    end
+
+    API.setDoorUnlock, API.setAutoEat = setDoorUnlock, setAutoEat
+    API.stopV37 = function() setDoorUnlock(false); setAutoEat(false) end
+
+    MovementTab:Toggle({ Title="Door Unlock (mở mọi cửa)", Desc="Mọi cửa mở sẵn cho bạn, chỉ trên máy bạn (cơ chế cửa của game chạy phía client)", Default=false, Callback=setDoorUnlock })
+    CombatTab:Toggle({ Title="Auto Eat (HP thấp)", Desc="Tự cầm đồ ăn và ăn khi HP ≤ ngưỡng, xong cầm lại tool cũ. Hết đồ thì tự đi lấy", Default=false, Callback=setAutoEat })
+    CombatTab:Slider({ Title="Auto Eat: ngưỡng HP", Step=5, Value={ Min=10, Max=95, Default=eatCfg.hp }, Callback=function(v) eatCfg.hp = v end })
+    CombatTab:Toggle({ Title="Auto Eat: tự lấy đồ ăn", Default=true, Callback=function(v) eatCfg.fetch = v end })
 end
 
 -- ===== SETTINGS =====
 local function unload()
     running = false
+    killToken += 1
     state.esp = false; refreshAllESP()
     destroyFOVCircle()
     safe("unload invisible",  setInvisible,   false)
     stopFly()
     if API.cleanupMisc then pcall(API.cleanupMisc) end
+    if API.stopXray then pcall(API.stopXray) end
+    if API.stopPunch then pcall(API.stopPunch) end
+    if API.stopV37 then pcall(API.stopV37) end
     safe("unload noclip", setNoclipMode, nil)
     if autoShootConn then autoShootConn:Disconnect(); autoShootConn=nil end
     if aimlockConn   then aimlockConn:Disconnect();   aimlockConn=nil end
@@ -1710,5 +2417,5 @@ task.spawn(function()
     end
 end)
 
-notify("PrisonHub","v3.3 Loaded ✓")
-log("INFO","PrisonHub v3.3 ready")
+notify("PrisonHub","v3.7 Loaded ✓")
+log("INFO","PrisonHub v3.7 ready")
